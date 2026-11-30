@@ -1,0 +1,73 @@
+name: Upstream launcher and team server
+
+on:
+  push:
+    branches: [build/upstream-2.1.6-runtime-gateway]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui-kit/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: npm ci
+      - name: Build the launcher app
+        run: |
+          npx --no-install tauri build --ci --target aarch64-apple-darwin --bundles app \
+            --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}'
+      - name: Verify and package the app
+        working-directory: src-tauri/target/aarch64-apple-darwin/release/bundle/macos
+        run: |
+          app='ShardBrowser Launcher.app'
+          codesign --verify --deep --strict "$app"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/shardbrowser-launcher"
+          tar -czf "$RUNNER_TEMP/launcher-mac-arm64.tar.gz" "$app"
+          cd "$RUNNER_TEMP"
+          shasum -a 256 launcher-mac-arm64.tar.gz > launcher.SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: launcher-mac-arm64
+          path: |
+            ${{ runner.temp }}/launcher-mac-arm64.tar.gz
+            ${{ runner.temp }}/launcher.SHA256
+          if-no-files-found: error
+
+  team-server:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and check the team server
+        working-directory: team-server
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          cd target/x86_64-unknown-linux-musl/release
+          ./shardbrowser-team-server --help
+          tar -czf "$RUNNER_TEMP/team-server-linux-x64.tar.gz" shardbrowser-team-server
+          cd "$RUNNER_TEMP"
+          sha256sum team-server-linux-x64.tar.gz > team-server.SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: team-server-linux-x64
+          path: |
+            ${{ runner.temp }}/team-server-linux-x64.tar.gz
+            ${{ runner.temp }}/team-server.SHA256
+          if-no-files-found: error
