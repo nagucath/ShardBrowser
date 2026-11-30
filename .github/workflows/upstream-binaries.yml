@@ -33,7 +33,7 @@ jobs:
         run: |
           app='ShardBrowser Launcher.app'
           codesign --verify --deep --strict "$app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/shardbrowser-launcher"
+          lipo "$app/Contents/MacOS/shardbrowser-launcher" -verify_arch arm64
           tar -czf "$RUNNER_TEMP/launcher-mac-arm64.tar.gz" "$app"
           cd "$RUNNER_TEMP"
           shasum -a 256 launcher-mac-arm64.tar.gz > launcher.SHA256
