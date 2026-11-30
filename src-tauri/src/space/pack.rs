@@ -14,7 +14,9 @@ use super::local::cookies;
 /// The format this launcher writes; a newer one is refused, not half-read.
 const FORMAT: u32 = 1;
 /// Older launchers cannot select the matching executable for a Roxy session.
-const ROXY_FORMAT: u32 = 2;
+const FIRST_ROXY_FORMAT: u32 = 2;
+/// Older Roxy-aware launchers reimport LumiLogin on startup and lose notes.
+const ROXY_FORMAT: u32 = 3;
 /// Where the browser data sits in the archive.
 const UDD: &str = "udd/";
 const MANIFEST: &str = "manifest.json";
@@ -166,7 +168,8 @@ fn pack_as(udd: &Path, out: &Path, budget: u64, os: &str) -> Result<Packed> {
         // committed to SQLite's WAL before an unclean exit.
         for rel in [
             crate::roxy_engine::CONFIG,
-            "Default/LumiLogin",
+            crate::roxy_engine::IMPORT,
+            crate::roxy_engine::RETAINED_IMPORT,
             "Default/Cookies-wal",
             "Default/Network/Cookies-wal",
             "Default/Login Data-wal",
@@ -325,7 +328,7 @@ fn unpack_on(zip_path: &Path, udd: &Path, os: &str) -> Result<Unpacked> {
     if manifest.format > ROXY_FORMAT {
         bail!("this session was saved by a newer launcher: update this one to open it");
     }
-    if manifest.format == ROXY_FORMAT {
+    if manifest.format >= FIRST_ROXY_FORMAT {
         if manifest.os != "macos" || os != "macos" {
             bail!("This session uses the macOS RoxyChrome stores");
         }
@@ -356,7 +359,7 @@ fn unpack_on(zip_path: &Path, udd: &Path, os: &str) -> Result<Unpacked> {
         }
         let dest = udd.join(rel);
         if rel == crate::roxy_engine::CONFIG {
-            if manifest.format != ROXY_FORMAT {
+            if manifest.format < FIRST_ROXY_FORMAT {
                 continue;
             }
             let mut staged = tempfile::NamedTempFile::new_in(udd)?;
@@ -519,6 +522,7 @@ mod tests {
         put(&src.join("Default/Cookies"), b"opaque cookie database fixture");
         put(&src.join("Default/Cookies-wal"), b"committed WAL fixture");
         put(&src.join("Default/LumiLogin"), b"opaque vendor fixture");
+        put(&src.join(crate::roxy_engine::RETAINED_IMPORT), b"retained import fixture");
         pack_as(&src, &zip, 65536, "macos").unwrap();
         assert!(unpack_on(&zip, &temp.path().join("foreign"), "linux").is_err());
         assert!(unpack_on(&zip, &dst, "macos").unwrap().raw);
@@ -526,6 +530,7 @@ mod tests {
         assert_eq!(fs::read(dst.join("Default/Cookies")).unwrap(), b"opaque cookie database fixture");
         assert_eq!(fs::read(dst.join("Default/Cookies-wal")).unwrap(), b"committed WAL fixture");
         assert_eq!(fs::read(dst.join("Default/LumiLogin")).unwrap(), b"opaque vendor fixture");
+        assert_eq!(fs::read(dst.join(crate::roxy_engine::RETAINED_IMPORT)).unwrap(), b"retained import fixture");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
