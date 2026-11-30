@@ -2,7 +2,7 @@ name: Upstream launcher and team server
 
 on:
   push:
-    branches: [build/upstream-2.1.6-runtime-gateway]
+    branches: [build/upstream-2.1.6-runtime-gateway, migration/roxychrome-150]
   workflow_dispatch:
 
 permissions:

@@ -13,6 +13,8 @@ use super::local::cookies;
 
 /// The format this launcher writes; a newer one is refused, not half-read.
 const FORMAT: u32 = 1;
+/// Older launchers cannot select the matching executable for a Roxy session.
+const ROXY_FORMAT: u32 = 2;
 /// Where the browser data sits in the archive.
 const UDD: &str = "udd/";
 const MANIFEST: &str = "manifest.json";
@@ -135,18 +137,50 @@ pub fn pack(udd: &Path, out: &Path, budget: u64) -> Result<Packed> {
 }
 
 fn pack_as(udd: &Path, out: &Path, budget: u64, os: &str) -> Result<Packed> {
-    // A store that cannot be read costs its own part of the session, not the rest.
-    let jar = cookies::export(udd).unwrap_or_else(|e| {
-        eprintln!("[launcher] session: cookies not read for the portable copy: {e:#}");
-        Vec::new()
-    });
-    let logins = cookies::export_logins(udd).unwrap_or_else(|e| {
-        eprintln!("[launcher] session: saved passwords not read for the portable copy: {e:#}");
-        Vec::new()
-    });
+    let roxy = crate::roxy_engine::has_config(udd)?;
+    if roxy && os != "macos" {
+        bail!("This RoxyChrome session must be packed on macOS");
+    }
+    if roxy && crate::reset::lock_is_live(udd) {
+        bail!("Close this RoxyChrome profile before packing its session");
+    }
+    let (jar, logins) = if roxy {
+        // The vendor's opaque stores must be restored by its original engine.
+        (Vec::new(), Vec::new())
+    } else {
+        let jar = cookies::export(udd).unwrap_or_else(|e| {
+            eprintln!("[launcher] session: cookies not read for the portable copy: {e:#}");
+            Vec::new()
+        });
+        let logins = cookies::export_logins(udd).unwrap_or_else(|e| {
+            eprintln!("[launcher] session: saved passwords not read for the portable copy: {e:#}");
+            Vec::new()
+        });
+        (jar, logins)
+    };
     let jar_json = serde_json::to_vec(&jar)?;
     let logins_json = serde_json::to_vec(&logins)?;
     let mut items = gather(udd);
+    if roxy {
+        // The original engine reopens its own stores, including transactions
+        // committed to SQLite's WAL before an unclean exit.
+        for rel in [
+            crate::roxy_engine::CONFIG,
+            "Default/LumiLogin",
+            "Default/Cookies-wal",
+            "Default/Network/Cookies-wal",
+            "Default/Login Data-wal",
+            "Default/Login Data For Account-wal",
+        ] {
+            let path = udd.join(rel);
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() => items.push(Item { rel: rel.into(), path, size: m.len() }),
+                Ok(_) => bail!("{rel} is not a regular file"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && rel != crate::roxy_engine::CONFIG => {}
+                Err(e) => return Err(e).with_context(|| format!("inspect {rel}")),
+            }
+        }
+    }
     let room = budget.saturating_sub((jar_json.len() + logins_json.len()) as u64);
     let left_out = trim(&mut items, room);
     let total: u64 = items.iter().map(|i| i.size).sum();
@@ -154,7 +188,7 @@ fn pack_as(udd: &Path, out: &Path, budget: u64, os: &str) -> Result<Packed> {
         bail!("the session is {} MB, more than the {} MB the server keeps", mb(total), mb(budget));
     }
     let manifest = Manifest {
-        format: FORMAT,
+        format: if roxy { ROXY_FORMAT } else { FORMAT },
         os: os.to_string(),
         made_at: now(),
         launcher: env!("CARGO_PKG_VERSION").to_string(),
@@ -177,9 +211,16 @@ fn pack_as(udd: &Path, out: &Path, budget: u64, os: &str) -> Result<Packed> {
     zip.write_all(&logins_json)?;
     for item in &items {
         // Gone since it was listed: the rest still goes.
-        let Ok(mut src) = fs::File::open(&item.path) else { continue };
+        let mut src = match fs::File::open(&item.path) {
+            Ok(src) => src,
+            Err(e) if roxy => return Err(e).with_context(|| format!("read Roxy session file {}", item.rel)),
+            Err(_) => continue,
+        };
         zip.start_file(format!("{UDD}{}", item.rel), if item.size >= STORE_FROM { big } else { small })?;
-        io::copy(&mut src, &mut zip).with_context(|| format!("pack {}", item.rel))?;
+        let copied = io::copy(&mut src, &mut zip).with_context(|| format!("pack {}", item.rel))?;
+        if roxy && copied != item.size {
+            bail!("Roxy session file {} changed while packing", item.rel);
+        }
     }
     let mut w = zip.finish()?;
     w.flush()?;
@@ -281,8 +322,18 @@ fn unpack_on(zip_path: &Path, udd: &Path, os: &str) -> Result<Unpacked> {
         let entry = zip.by_name(MANIFEST).context("the session has no manifest")?;
         serde_json::from_reader(entry).context("the session's manifest is not readable")?
     };
-    if manifest.format > FORMAT {
+    if manifest.format > ROXY_FORMAT {
         bail!("this session was saved by a newer launcher: update this one to open it");
+    }
+    if manifest.format == ROXY_FORMAT {
+        if manifest.os != "macos" || os != "macos" {
+            bail!("This session uses the macOS RoxyChrome stores");
+        }
+        let config = zip.by_name(&format!("{UDD}{}", crate::roxy_engine::CONFIG))
+            .context("Roxy session is missing lumi.conf")?;
+        if config.is_dir() || config.size() == 0 {
+            bail!("Roxy session contains no usable lumi.conf");
+        }
     }
     let raw = manifest.os == os && os != "windows";
     let mut total = 0u64;
@@ -304,6 +355,19 @@ fn unpack_on(zip_path: &Path, udd: &Path, os: &str) -> Result<Unpacked> {
             bail!("the session unpacks to more than {} MB", mb(UNPACK_MAX));
         }
         let dest = udd.join(rel);
+        if rel == crate::roxy_engine::CONFIG {
+            if manifest.format != ROXY_FORMAT {
+                continue;
+            }
+            let mut staged = tempfile::NamedTempFile::new_in(udd)?;
+            let n = io::copy(&mut entry.by_ref().take(size + 1), staged.as_file_mut())?;
+            if n != size {
+                bail!("lumi.conf in the session is not the size it says");
+            }
+            staged.as_file().sync_all()?;
+            staged.persist(&dest).context("restore lumi.conf")?;
+            continue;
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -442,6 +506,31 @@ mod tests {
         assert_eq!(fs::read(udd.join("Default/Preferences")).unwrap(), br#"{"profile":{"name":"x"}}"#);
         assert!(!dir.join("escape.txt").exists() && !dir.parent().unwrap().join("climb.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn roxy_migration_round_trip_preserves_the_original_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let dst = temp.path().join("clean-client");
+        let zip = temp.path().join("session.zip");
+        let config = b"\x00fixture for one profile\xff";
+        put(&src.join(crate::roxy_engine::CONFIG), config);
+        put(&src.join("Default/Cookies"), b"opaque cookie database fixture");
+        put(&src.join("Default/Cookies-wal"), b"committed WAL fixture");
+        put(&src.join("Default/LumiLogin"), b"opaque vendor fixture");
+        pack_as(&src, &zip, 65536, "macos").unwrap();
+        assert!(unpack_on(&zip, &temp.path().join("foreign"), "linux").is_err());
+        assert!(unpack_on(&zip, &dst, "macos").unwrap().raw);
+        assert_eq!(fs::read(dst.join(crate::roxy_engine::CONFIG)).unwrap(), config);
+        assert_eq!(fs::read(dst.join("Default/Cookies")).unwrap(), b"opaque cookie database fixture");
+        assert_eq!(fs::read(dst.join("Default/Cookies-wal")).unwrap(), b"committed WAL fixture");
+        assert_eq!(fs::read(dst.join("Default/LumiLogin")).unwrap(), b"opaque vendor fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dst.join(crate::roxy_engine::CONFIG)).unwrap().permissions().mode() & 0o077, 0);
+        }
     }
 
     #[test]

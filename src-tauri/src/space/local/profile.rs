@@ -131,6 +131,9 @@ pub struct StoredProfile {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct StoredMeta {
+    /// Keep the original Chrome engine during a staged profile migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roxy_chrome_major: Option<u16>,
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -584,6 +587,8 @@ pub(in crate::space) fn make_copy(src: &mut StoredProfile) -> String {
         .unwrap_or("profile")
         .to_string();
     src.meta.id = uuid::Uuid::new_v4().to_string();
+    // A copy starts with empty browser data and has no vendor startup file.
+    src.meta.roxy_chrome_major = None;
     src.meta.last_launched_at = None;
     src.meta.created_at = None;
     src.meta.pinned = false;

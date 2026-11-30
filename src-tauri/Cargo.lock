@@ -5695,6 +5695,7 @@ dependencies = [
  "tauri-plugin-updater",
  "team-model",
  "team-wire",
+ "tempfile",
  "tiny-skia",
  "tokio",
  "tokio-rustls",

@@ -10,6 +10,7 @@ mod mcp_setup;
 mod migrate;
 mod process;
 mod psapi;
+mod roxy_engine;
 mod runtime;
 mod settings;
 mod store;

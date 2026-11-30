@@ -101,6 +101,7 @@ ring = "0.17"
 argon2 = "0.5"
 zeroize = "1"
 quick-xml = "0.39"
+tempfile = "3"
 # Self-bootstrapping runtime: zip extraction of the chrome bundle
 # downloaded from Cloudflare R2 on first launch (src/runtime.rs).
 zip = { version = "2", default-features = false, features = ["deflate"] }

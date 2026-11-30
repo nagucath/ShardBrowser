@@ -519,20 +519,18 @@ async fn launch_using(
     let _one = Starting::claim(profile_id)?;
     // The passes first: a profile this door may not start is not there, engine or not.
     let mut _held = None;
-    let (bin, input) = match crate::team::active_team() {
+    let input = match crate::team::active_team() {
         Some(team) => {
             // Just after the launcher started its lists may not be read yet: a start from any door waits for them.
             crate::space::ready().await;
             let (start, cookies) = crate::space::open::passes(&team, profile_id, opts.enable_cdp).await?;
-            let bin = binary()?;
             // Asked of the server: a lock or a cancel that came meanwhile stops it here.
             may_spawn(profile_id)?;
-            (bin, team_input(&team, &start, cookies.as_ref()).await?)
+            team_input(&team, &start, cookies.as_ref()).await?
         }
         None => {
             let start = perm::start(profile_id)?;
             let cookies = if opts.enable_cdp { Some(perm::cookies(profile_id)?) } else { None };
-            let bin = binary()?;
             // An extension swap is waited out; none starts until the browser is tracked.
             _held = Some(extensions::begin_launch(profile_id).await?);
             let mut input = launch_input(&start, cookies.as_ref(), opts.password)?;
@@ -544,8 +542,12 @@ async fn launch_using(
                     may_spawn(profile_id)?;
                 }
             }
-            (bin, input)
+            input
         }
+    };
+    let bin = match input.stored.meta.roxy_chrome_major {
+        Some(major) => crate::roxy_engine::resolve(major, &input.udd)?,
+        None => binary()?,
     };
     start_browser(&bin, input, opts).await
 }
