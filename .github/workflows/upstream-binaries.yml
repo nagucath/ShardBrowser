@@ -23,6 +23,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: src-tauri -> target
+          key: mac-arm64
+          cache-on-failure: true
       - run: npm ci
       - name: Build the launcher app
         run: |

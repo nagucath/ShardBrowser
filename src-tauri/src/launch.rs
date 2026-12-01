@@ -546,7 +546,7 @@ async fn launch_using(
         }
     };
     let bin = match input.stored.meta.roxy_chrome_major {
-        Some(major) => crate::roxy_engine::resolve(major, &input.udd)?,
+        Some(major) => crate::roxy_engine::resolve(major, &input.udd, input.proxy.as_ref())?,
         None => binary()?,
     };
     start_browser(&bin, input, opts).await

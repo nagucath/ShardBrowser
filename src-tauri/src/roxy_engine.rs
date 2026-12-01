@@ -1,5 +1,9 @@
+use crate::space::proxy::ProxyEntry;
+use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit};
 use anyhow::{bail, Context, Result};
+use base64::Engine;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(crate) const CONFIG: &str = "lumi.conf";
@@ -18,7 +22,7 @@ pub(crate) fn has_config(udd: &Path) -> Result<bool> {
 
 /// Only the major version travels with the profile. The executable comes from
 /// a local Roxy installation, never from an executable path in a session.
-pub(crate) fn resolve(major: u16, udd: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve(major: u16, udd: &Path, proxy: Option<&ProxyEntry>) -> Result<PathBuf> {
     if !cfg!(target_os = "macos") {
         bail!("This profile uses RoxyChrome {major} for macOS");
     }
@@ -27,8 +31,90 @@ pub(crate) fn resolve(major: u16, udd: &Path) -> Result<PathBuf> {
     }
     let support = dirs::data_local_dir().context("macOS Application Support is unavailable")?;
     let exe = installed(&support, major)?;
+    apply_proxy(udd, proxy)?;
     preserve_password_notes(udd)?;
     Ok(exe)
+}
+
+// Codec used by the installed RoxyBrowser 4.0.5 native configuration writer.
+// These are vendor format constants, not a user's secret or an archive key.
+const CONFIG_KEY: &[u8; 32] = b"402ead7d23b43b6d1e0528d4f99c59bd";
+const CONFIG_NONCE: &[u8; 12] = b"3a105229aa31";
+
+fn open_config(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let text =
+        std::str::from_utf8(bytes).context("Native Roxy configuration is not base64 text")?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .context("Unsupported native Roxy configuration encoding")?;
+    let cipher = Aes256Gcm::new_from_slice(CONFIG_KEY).expect("fixed vendor config key length");
+    let clear = cipher
+        .decrypt(aes_gcm::Nonce::from_slice(CONFIG_NONCE), data.as_slice())
+        .map_err(|_| anyhow::anyhow!("Native Roxy configuration authentication failed"))?;
+    serde_json::from_slice(&clear).context("Unsupported native Roxy configuration object")
+}
+
+fn seal_config(config: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(CONFIG_KEY).expect("fixed vendor config key length");
+    let clear = serde_json::to_vec(config)?;
+    let data = cipher
+        .encrypt(aes_gcm::Nonce::from_slice(CONFIG_NONCE), clear.as_slice())
+        .map_err(|_| anyhow::anyhow!("Could not encode native Roxy configuration"))?;
+    Ok(base64::engine::general_purpose::STANDARD
+        .encode(data)
+        .into_bytes())
+}
+
+/// RoxyChrome uses fproxy from lumi.conf, ignoring Chromium's --proxy-server.
+/// Apply the bound proxy on every launch, including starts after a sync restore.
+fn apply_proxy(udd: &Path, proxy: Option<&ProxyEntry>) -> Result<()> {
+    if !has_config(udd)? || crate::reset::lock_is_live(udd) {
+        bail!("Close the RoxyChrome profile before preparing its native configuration");
+    }
+    let path = udd.join(CONFIG);
+    let before = fs::read(&path).context("Read native Roxy configuration")?;
+    let mut config = open_config(&before)?;
+    let wanted = match proxy {
+        Some(p) => {
+            if p.host.trim().is_empty() || p.port == 0 {
+                bail!("The bound Roxy proxy requires a host and a nonzero port");
+            }
+            let mut value = match config.get("fproxy") {
+                Some(serde_json::Value::Object(existing)) => existing.clone(),
+                None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+                _ => bail!("Unsupported native Roxy proxy object"),
+            };
+            value.insert("type".into(), serde_json::to_value(&p.kind)?);
+            value.insert("host".into(), serde_json::json!(p.host));
+            value.insert("port".into(), serde_json::json!(p.port));
+            value.insert("username".into(), serde_json::json!(p.username));
+            value.insert("password".into(), serde_json::json!(p.password));
+            Some(serde_json::Value::Object(value))
+        }
+        None => None,
+    };
+    if config.get("fproxy") == wanted.as_ref() {
+        return Ok(());
+    }
+    match wanted {
+        Some(value) => {
+            config.insert("fproxy".into(), value);
+        }
+        None => {
+            config.remove("fproxy");
+        }
+    }
+    let bytes = seal_config(&config)?;
+    let mut staged = tempfile::NamedTempFile::new_in(udd)?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    if fs::read(&path)? != before {
+        bail!("Native Roxy configuration changed during launch preparation");
+    }
+    staged
+        .persist(&path)
+        .context("Save native Roxy proxy configuration")?;
+    Ok(())
 }
 
 /// RoxyChrome imports LumiLogin again on startup. The import rebuilds logins
@@ -97,6 +183,76 @@ fn installed(support: &Path, major: u16) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_codec_matches_the_original_browser_writer() {
+        let bytes = b"SyWcwuB//+Tdh2yYY+mSfpJuq9ZxRSz3C4Iws/MQHYgWKt4N162ykg==";
+        let expected = serde_json::json!({"windowName":"fixture"});
+        assert_eq!(open_config(bytes).unwrap(), *expected.as_object().unwrap());
+        assert_eq!(seal_config(expected.as_object().unwrap()).unwrap(), bytes);
+    }
+
+    fn proxy_fixture() -> ProxyEntry {
+        serde_json::from_value(serde_json::json!({
+            "name":"fixture", "kind":"socks5", "host":"127.0.0.1", "port":34567,
+            "username":"test user", "password":"test-only-password"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn native_proxy_changes_preserve_the_entire_fingerprint_and_repeat_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = serde_json::json!({
+            "canvasContext":{"noise":17},"windowName":"synthetic","navigator":{"language":"en-US"},
+            "fproxy":{"type":"http","host":"old.invalid","port":8080,"username":"before", "password":"before", "proxyByPassList":"internal.invalid"}
+        });
+        fs::write(
+            dir.path().join(CONFIG),
+            seal_config(original.as_object().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let proxy = proxy_fixture();
+        apply_proxy(dir.path(), Some(&proxy)).unwrap();
+        let bytes = fs::read(dir.path().join(CONFIG)).unwrap();
+        let changed = open_config(&bytes).unwrap();
+        assert_eq!(changed["fproxy"]["type"], "socks5");
+        assert_eq!(changed["fproxy"]["host"], "127.0.0.1");
+        assert_eq!(changed["fproxy"]["port"], 34567);
+        assert_eq!(changed["fproxy"]["username"], "test user");
+        assert_eq!(changed["fproxy"]["password"], "test-only-password");
+        assert_eq!(changed["fproxy"]["proxyByPassList"], "internal.invalid");
+        let mut other = changed.clone();
+        other.remove("fproxy");
+        let mut expected = original.as_object().unwrap().clone();
+        expected.remove("fproxy");
+        assert_eq!(other, expected);
+        apply_proxy(dir.path(), Some(&proxy)).unwrap();
+        assert_eq!(fs::read(dir.path().join(CONFIG)).unwrap(), bytes);
+        apply_proxy(dir.path(), None).unwrap();
+        assert_eq!(
+            open_config(&fs::read(dir.path().join(CONFIG)).unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn corrupt_native_config_and_invalid_proxy_never_get_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG);
+        let encoded =
+            seal_config(serde_json::json!({"name":"fixture"}).as_object().unwrap()).unwrap();
+        let mut corrupt = encoded.clone();
+        corrupt[0] = if corrupt[0] == b'A' { b'B' } else { b'A' };
+        fs::write(&path, &corrupt).unwrap();
+        assert!(apply_proxy(dir.path(), Some(&proxy_fixture())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        fs::write(&path, &encoded).unwrap();
+        let mut p = proxy_fixture();
+        p.port = 0;
+        assert!(apply_proxy(dir.path(), Some(&p)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), encoded);
+    }
 
     #[test]
     fn notes_keep_the_native_database_and_preserve_the_vendor_import() {
