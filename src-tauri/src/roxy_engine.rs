@@ -353,4 +353,16 @@ mod tests {
         fs::write(support.path().join(CONFIG), []).unwrap();
         assert!(has_config(support.path()).is_err());
     }
+    #[test]
+    fn native_configuration_keeps_floating_fingerprint_bits() {
+        // A real native parameter whose least significant bit drifted when
+        // the default JSON parser read it before a proxy rewrite.
+        let raw = br#"{"clientRects":{"clientRectsNoiseFactorX":-0.43938498533260684}}"#;
+        let cfg: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(raw).unwrap();
+        let expected = (-0.43938498533260684_f64).to_bits();
+        assert_eq!(cfg["clientRects"]["clientRectsNoiseFactorX"].as_f64().unwrap().to_bits(), expected);
+        let opened = open_config(&seal_config(&cfg).unwrap()).unwrap();
+        assert_eq!(opened["clientRects"]["clientRectsNoiseFactorX"].as_f64().unwrap().to_bits(), expected);
+    }
+
 }
