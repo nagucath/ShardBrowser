@@ -32,7 +32,7 @@ pub(crate) fn resolve(major: u16, udd: &Path, proxy: Option<&ProxyEntry>) -> Res
     let support = dirs::data_local_dir().context("macOS Application Support is unavailable")?;
     let exe = installed(&support, major)?;
     apply_proxy(udd, proxy)?;
-    preserve_password_notes(udd)?;
+    preserve_password_store(udd)?;
     Ok(exe)
 }
 
@@ -117,10 +117,10 @@ fn apply_proxy(udd: &Path, proxy: Option<&ProxyEntry>) -> Result<()> {
     Ok(())
 }
 
-/// RoxyChrome imports LumiLogin again on startup. The import rebuilds logins
-/// and deletes their password_notes. A database that already has notes is the
-/// authoritative store. Retain the opaque import beside it for recovery.
-fn preserve_password_notes(udd: &Path) -> Result<()> {
+/// A copied native login database is the authoritative snapshot, including
+/// its form variants and deletions. Roxy's portable importer rebuilds that
+/// database, so retain its input when a native store is already present.
+fn preserve_password_store(udd: &Path) -> Result<()> {
     let source = udd.join(IMPORT);
     let retained = udd.join(RETAINED_IMPORT);
     if !regular_file(&source)? {
@@ -143,11 +143,21 @@ fn preserve_password_notes(udd: &Path) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_notes')",
             [], |r| r.get(0),
         ).with_context(|| format!("read {name} schema"))?;
-        if table
+        let native_store: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='logins')",
+            [],
+            |r| r.get(0),
+        )?;
+        let authoritative = native_store
+            && (name == "Default/Login Data"
+                || db.query_row("SELECT EXISTS(SELECT 1 FROM logins)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?);
+        let has_notes = table
             && db.query_row("SELECT EXISTS(SELECT 1 FROM password_notes)", [], |r| {
                 r.get::<_, bool>(0)
-            })?
-        {
+            })?;
+        if authoritative || has_notes {
             regular_file(&retained)?;
             fs::rename(&source, &retained)
                 .context("retain LumiLogin before reopening saved password notes")?;
@@ -260,28 +270,60 @@ mod tests {
         let p = dir.path();
         fs::create_dir(p.join("Default")).unwrap();
         fs::write(p.join(IMPORT), b"opaque first snapshot").unwrap();
-        preserve_password_notes(p).unwrap();
+        preserve_password_store(p).unwrap();
         assert!(p.join(IMPORT).exists());
         let db = rusqlite::Connection::open(p.join("Default/Login Data For Account")).unwrap();
         db.execute_batch("CREATE TABLE password_notes(value TEXT);")
             .unwrap();
-        preserve_password_notes(p).unwrap();
+        preserve_password_store(p).unwrap();
         assert!(p.join(IMPORT).exists());
         db.execute("INSERT INTO password_notes VALUES ('synthetic note')", [])
             .unwrap();
         drop(db);
-        preserve_password_notes(p).unwrap();
+        preserve_password_store(p).unwrap();
         assert!(!p.join(IMPORT).exists());
         assert_eq!(
             fs::read(p.join(RETAINED_IMPORT)).unwrap(),
             b"opaque first snapshot"
         );
-        preserve_password_notes(p).unwrap();
+        preserve_password_store(p).unwrap();
         fs::write(p.join(IMPORT), b"opaque newer snapshot").unwrap();
-        preserve_password_notes(p).unwrap();
+        preserve_password_store(p).unwrap();
         assert_eq!(
             fs::read(p.join(RETAINED_IMPORT)).unwrap(),
             b"opaque newer snapshot"
+        );
+    }
+
+    #[test]
+    fn existing_native_logins_and_explicit_deletions_are_not_reimported() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fs::create_dir(p.join("Default")).unwrap();
+        let db = rusqlite::Connection::open(p.join("Default/Login Data")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE logins(id INTEGER PRIMARY KEY); INSERT INTO logins VALUES(1);",
+        )
+        .unwrap();
+        drop(db);
+        fs::write(p.join(IMPORT), b"native import with one login").unwrap();
+        preserve_password_store(p).unwrap();
+        assert!(!p.join(IMPORT).exists());
+        let db = rusqlite::Connection::open(p.join("Default/Login Data")).unwrap();
+        db.execute("DELETE FROM logins", []).unwrap();
+        drop(db);
+        fs::write(p.join(IMPORT), b"stale import before deletion").unwrap();
+        preserve_password_store(p).unwrap();
+        assert!(!p.join(IMPORT).exists());
+        assert_eq!(
+            fs::read(p.join(RETAINED_IMPORT)).unwrap(),
+            b"stale import before deletion"
+        );
+        let db = rusqlite::Connection::open(p.join("Default/Login Data")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM logins", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 
@@ -292,7 +334,7 @@ mod tests {
         fs::create_dir(p.join("Default")).unwrap();
         fs::write(p.join(IMPORT), b"native import").unwrap();
         fs::write(p.join("Default/Login Data"), b"not a database").unwrap();
-        assert!(preserve_password_notes(p).is_err());
+        assert!(preserve_password_store(p).is_err());
         assert_eq!(fs::read(p.join(IMPORT)).unwrap(), b"native import");
         assert!(!p.join(RETAINED_IMPORT).exists());
     }
